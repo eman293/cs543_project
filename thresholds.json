@@ -1,0 +1,13 @@
+{
+    "head_yaw_left": 30.0,
+    "head_yaw_right": 30.0,
+    "head_pitch_up": 25.0,
+    "head_pitch_down": 20.0,
+    "head_roll": 35.0,
+    "gaze_yaw_left": 30.0,
+    "gaze_yaw_right": 30.0,
+    "gaze_pitch_up": 20.0,
+    "gaze_pitch_down": 20.0,
+    "decision_mode": "either",
+    "eyes_closed_is_distracted": false
+  }
