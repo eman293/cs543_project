@@ -1,11 +1,12 @@
-"""Evaluates a checkpoint on the held-out-driver TEST set, separately per camera.
+"""
+Evaluates a checkpoint on the held-out-driver TEST set, separately per camera.
 
 Reports:
-  * per-class precision/recall/F1 and a confusion matrix (PNG)
-  * binary "phone" (c1-c4) and "looking at phone" (c1,c3) detection. For a
-    10-class model these come from summing class probabilities. The alert threshold is
-    chosen on the VALIDATION split for a target recall, then applied unchanged to test.
-  * predictions.csv with per-image probabilities (useful for error analysis)
+  - per-class precision/recall/F1 and a confusion matrix (PNG)
+  - binary "phone" (c1-c4) and "looking at phone" (c1,c3) detection. For a
+  - 10-class model these come from summing class probabilities. The alert threshold is
+  - chosen on the VALIDATION split for a target recall, then applied unchanged to test.
+  - predictions.csv with per-image probabilities (useful for error analysis)
 
 Example:
     python src/evaluate.py runs/r50_10c/best.pt --target-recall 0.95

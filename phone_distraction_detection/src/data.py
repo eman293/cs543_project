@@ -1,21 +1,6 @@
-"""Dataset indexing, driver-held-out validation split, transforms and Dataset for
+"""
+Dataset indexing, driver-held-out validation split, transforms and Dataset for
 the AUC Distracted Driver v2 dataset (v2_cam1_cam2_ split_by_driver).
-
-Layout expected:
-    <root>/Camera 1/{train,test}/c0..c9/*.jpg   (1920x1080, real car)
-    <root>/Camera 2/{train,test}/c0..c9/*.jpg   (640x480, lab rig, mirrored view)
-
-Why the validation split works the way it does
-----------------------------------------------
-The official train/test split is already by driver, but there are no driver IDs
-in the filenames, so we can't hold out drivers from train directly. Filenames are
-frame numbers that run sequentially *within each class folder*, and drivers
-appear in the same order in every class (checked by eye). So taking the last
-`val_frac` of IDs in every class holds out roughly the same final few drivers
-in all classes. Each cut is moved to the largest ID gap nearby, which is
-usually a clip/driver boundary, to limit one driver ending up on both sides.
-Never split randomly by image: neighbouring frames are near-duplicates and a
-random split will report inflated (~99%) accuracy.
 """
 from __future__ import annotations
 

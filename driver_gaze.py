@@ -510,7 +510,7 @@ if __name__ == "__main__":
                                               "runs/r50_10c/best.pt)")
     p.add_argument("--phone-fronts", help="--phone: fronts_by_camera.json (default under phone_distraction_detection/)")
     p.add_argument("--phone-fusion", help="--phone: fusion.json (default under phone_distraction_detection/)")
-    p.add_argument("--phone-method", default="fused", help="--phone: fused, fused_interactions, classifier, gaze or rule")
+    p.add_argument("--phone-method", default="fused", help="--phone: fused, fused_interactions, classifier or gaze")
     p.add_argument("--phone-device", help="--phone: classifier device (cuda, mps or cpu)")
     p.add_argument("--alert-s", type=float, default=2.0, help="--phone, video: seconds of phone use before phone_alert")
     args = p.parse_args()
