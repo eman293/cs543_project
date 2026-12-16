@@ -25,6 +25,18 @@ Distraction label
 
     Every result also has status ("attentive", "distracted" or "unknown")
     change thresholds with DriverGazeEstimator(..., thresholds="thresholds.json") or thresholds={...}:
+
+Phone distraction (optional, needs torch/torchvision and phone_gaze.py next to this file)
+
+    Adds "is the driver looking at their phone?" from a ResNet phone classifier fused with
+    head/eye gaze (see phone_gaze.py / phone_distraction_detection/). Results gain
+    eyes_on_phone, phone_score, p_phone, p_text, ...; when eyes_on_phone is true, status
+    becomes "distracted" with reason "eyes on phone" (also when the face is not measurable).
+    On video, phone_alert turns on after alert_s (2 s) of continuous phone use.
+
+    est = PhoneDistractionEstimator("best.pt", front="front.json", camera=1)
+    python driver_gaze.py best.pt frame.jpg --front front.json --phone --camera 1 --save annotated.jpg
+    python driver_gaze.py best.pt drive.mp4 --front front.json --phone --camera 1 --save annotated.mp4
 """
 
 import csv
@@ -364,6 +376,110 @@ class DriverGazeEstimator:
         return out
 
 
+PHONE_DIR = Path(__file__).resolve().parent / "phone_distraction_detection"
+PHONE_DEFAULTS = dict(
+    classifier=PHONE_DIR / "runs" / "r50_10c" / "best.pt",
+    fronts=PHONE_DIR / "runs" / "phone_gaze" / "fronts_by_camera.json",
+    fusion=PHONE_DIR / "runs" / "phone_gaze" / "fusion.json")
+
+
+def _phone_module():
+    import sys
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import phone_gaze
+    return phone_gaze
+
+
+class PhoneDistractionEstimator(DriverGazeEstimator):
+    """DriverGazeEstimator plus phone-distraction detection. Every original output
+    field is computed exactly as by DriverGazeEstimator; phone fields are added:
+
+      eyes_on_phone   fused classifier+gaze decision for this frame
+      phone_score     fused score (compare with phone_threshold)
+      p_phone, p_text, p_talk, phone_top_class   ResNet classifier outputs
+      phone_smoothed, on_phone_s, phone_alert    video only (stream/process_video)
+
+    camera picks the per-camera calibration (1 = AUC Camera 1 view, 2 = Camera 2).
+    phone_sets_status=True makes status "distracted" (reason "eyes on phone") when
+    eyes_on_phone is true."""
+
+    def __init__(self, weights, phone_classifier=None, phone_fronts=None, phone_fusion=None, camera=1,
+                 phone_method="fused", phone_device=None, phone_sets_status=True, alert_s=2.0, smooth_s=0.5,
+                 **kwargs):
+        super().__init__(weights, **kwargs)
+        self._init_phone(phone_classifier, phone_fronts, phone_fusion, camera, phone_method, phone_device,
+                         phone_sets_status, alert_s, smooth_s)
+
+    @classmethod
+    def attach(cls, estimator, **phone_kwargs):
+        """Adds phone detection to an existing DriverGazeEstimator in place, reusing
+        its loaded models. Returns the same object."""
+        estimator.__class__ = cls
+        estimator._init_phone(**phone_kwargs)
+        return estimator
+
+    def _init_phone(self, phone_classifier=None, phone_fronts=None, phone_fusion=None, camera=1,
+                    phone_method="fused", phone_device=None, phone_sets_status=True, alert_s=2.0, smooth_s=0.5):
+        pg = _phone_module()
+        paths = dict(classifier=phone_classifier or PHONE_DEFAULTS["classifier"],
+                     fronts=phone_fronts or PHONE_DEFAULTS["fronts"], fusion=phone_fusion or PHONE_DEFAULTS["fusion"])
+        for name, path in paths.items():
+            if isinstance(path, (str, Path)) and not Path(path).exists():
+                raise FileNotFoundError(f"phone {name} not found: {path}")
+        self.phone = pg.PhoneGazePipeline.from_estimator(self, paths["classifier"], paths["fronts"], paths["fusion"],
+                                                         device=phone_device, method=phone_method)
+        self.camera, self.phone_sets_status = camera, phone_sets_status
+        self.alert_s, self.smooth_s = alert_s, smooth_s
+        self._phone_tracker = pg.PhoneAlertTracker
+
+    def predict(self, image, group="", camera=None):
+        img = cv2.imread(str(image)) if isinstance(image, (str, Path)) else image
+        if img is None:
+            raise IOError(f"Cannot read image: {image}")
+        r = super().predict(img, group=group)
+        ph = self.phone.predict(img, camera or self.camera)
+        r.update(eyes_on_phone=ph["eyes_on_phone"], phone_score=ph["score"], phone_threshold=ph["threshold"],
+                 p_phone=ph["p_phone"], p_text=ph["p_text"], p_talk=ph["p_talk"],
+                 phone_top_class=ph["top_class_name"], phone_smoothed=None, on_phone_s=None, phone_alert=None)
+        return self.label(r)
+
+    def label(self, r):
+        r = super().label(r)
+        if self.phone_sets_status and r.get("eyes_on_phone"):
+            reasons = [x for x in (r.get("reasons") or "").split(", ") if x and x != "face not measurable"]
+            r.update(status="distracted", distracted=True, reasons=", ".join(["eyes on phone"] + reasons))
+        return r
+
+    def stream(self, source, group="", every=1, max_frames=None, smooth=1, with_frame=False):
+        tracker = self._phone_tracker(self.smooth_s, self.alert_s)
+        for item in super().stream(source, group=group, every=every, max_frames=max_frames, smooth=smooth,
+                                   with_frame=with_frame):
+            r = item[0] if with_frame else item
+            t = tracker.update(r["time_s"], r["phone_score"], r["phone_threshold"])
+            r.update(phone_smoothed=t["smoothed"], on_phone_s=t["on_phone_s"], phone_alert=t["alert"])
+            yield item
+
+    def draw(self, image, result):
+        out = DriverGazeEstimator.draw(image, result)
+        if "eyes_on_phone" not in result:
+            return out
+        if result.get("phone_alert"):
+            line, colour = f"PHONE ALERT ({result['on_phone_s']:.1f}s)", (0, 0, 255)
+        elif result["eyes_on_phone"]:
+            line, colour = "eyes on phone", (0, 165, 255)
+        else:
+            line, colour = "phone: no", (0, 220, 0)
+        line += f"  score {result['phone_score']:.2f}/{result['phone_threshold']:.2f}  P(phone) {result['p_phone']:.2f}"
+        scale = max(out.shape[1] / 1000, 0.4)
+        x, y = 10, int(4 * 40 * scale)
+        (tw, th), base = cv2.getTextSize(line, cv2.FONT_HERSHEY_SIMPLEX, scale, 1)
+        cv2.rectangle(out, (x - 4, y - th - 4), (x + tw + 4, y + base + 2), (0, 0, 0), -1)
+        cv2.putText(out, line, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale, colour, 1, cv2.LINE_AA)
+        return out
+
+
 if __name__ == "__main__":
     import argparse
 
@@ -387,6 +503,16 @@ if __name__ == "__main__":
     p.add_argument("--group", default="", help="per-folder front key in front.json")
     p.add_argument("--thresholds", help="path to a thresholds JSON file, or a JSON string such as "
                                         "'{\"head_yaw_left\": 20}'")
+    p.add_argument("--phone", action="store_true",
+                   help="also detect phone distraction (ResNet + gaze fusion, see phone_gaze.py)")
+    p.add_argument("--camera", type=int, default=1, help="--phone: calibration to use (1 or 2, AUC camera views)")
+    p.add_argument("--phone-classifier", help="--phone: ResNet checkpoint (default: phone_distraction_detection/"
+                                              "runs/r50_10c/best.pt)")
+    p.add_argument("--phone-fronts", help="--phone: fronts_by_camera.json (default under phone_distraction_detection/)")
+    p.add_argument("--phone-fusion", help="--phone: fusion.json (default under phone_distraction_detection/)")
+    p.add_argument("--phone-method", default="fused", help="--phone: fused, fused_interactions, classifier, gaze or rule")
+    p.add_argument("--phone-device", help="--phone: classifier device (cuda, mps or cpu)")
+    p.add_argument("--alert-s", type=float, default=2.0, help="--phone, video: seconds of phone use before phone_alert")
     args = p.parse_args()
 
     device = int(args.device) if args.device and args.device.isdigit() else args.device
@@ -394,6 +520,10 @@ if __name__ == "__main__":
                               imgsz=args.imgsz, device=device, face_model=args.face_model,
                               thresholds=(args.thresholds if Path(args.thresholds).is_file() else json.loads(args.thresholds))
                               if args.thresholds else None)
+    if args.phone:
+        est = PhoneDistractionEstimator.attach(
+            est, phone_classifier=args.phone_classifier, phone_fronts=args.phone_fronts, phone_fusion=args.phone_fusion,
+            camera=args.camera, phone_method=args.phone_method, phone_device=args.phone_device, alert_s=args.alert_s)
     VIDEO_EXT = {".mp4", ".avi", ".mov", ".mkv", ".webm", ".m4v", ".mpg", ".mpeg"}
     first = args.images[0]
     if len(args.images) == 1 and (first.isdigit() or "://" in first or Path(first).suffix.lower() in VIDEO_EXT):

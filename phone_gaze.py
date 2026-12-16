@@ -353,12 +353,48 @@ def apply_rule(rule, feats):
 # --------------------------------------------------------------------------- #
 # End-to-end pipeline
 # --------------------------------------------------------------------------- #
+class PhoneAlertTracker:
+    """Temporal logic for video: 'smoothed' = mean score over the last smooth_s
+    seconds; 'alert' turns on once smoothed has stayed above the threshold for
+    alert_s seconds (NHTSA's 2 s eyes-off-road guideline)."""
+
+    def __init__(self, smooth_s=0.5, alert_s=2.0):
+        self.smooth_s, self.alert_s = smooth_s, alert_s
+        self.recent, self.run_start = deque(), None
+
+    def update(self, t, score, threshold):
+        self.recent.append((t, score))
+        while self.recent and t - self.recent[0][0] > self.smooth_s:
+            self.recent.popleft()
+        smoothed = float(np.mean([s for _, s in self.recent]))
+        on = smoothed >= threshold
+        self.run_start = (self.run_start if self.run_start is not None else t) if on else None
+        duration = 0.0 if self.run_start is None else t - self.run_start
+        return dict(smoothed=smoothed, on_phone_s=duration, alert=bool(on and duration >= self.alert_s))
+
+
 class PhoneGazePipeline:
     def __init__(self, classifier, gaze_weights, fronts, fusion, device=None, gaze_device=None,
                  method="fused", retry=True, **estimator_kwargs):
         self.classifier = PhoneClassifier(classifier, device=device)
         self.gaze = GazeMeasurer(gaze_weights, fronts=fronts, device=gaze_device, retry=retry,
                                  **estimator_kwargs)
+        self._set_fusion(fusion, method)
+
+    @classmethod
+    def from_estimator(cls, estimator, classifier, fronts, fusion, device=None, method="fused", retry=True):
+        """Builds the pipeline around an existing DriverGazeEstimator, reusing its
+        already-loaded YOLO detector and MediaPipe landmarker instead of loading new ones."""
+        self = cls.__new__(cls)
+        self.classifier = classifier if isinstance(classifier, PhoneClassifier) else \
+            PhoneClassifier(classifier, device=device)
+        gaze = GazeMeasurer.__new__(GazeMeasurer)
+        gaze.est, gaze.fronts, gaze.retry = estimator, load_fronts(fronts), retry
+        self.gaze = gaze
+        self._set_fusion(fusion, method)
+        return self
+
+    def _set_fusion(self, fusion, method):
         self.fusion = json.loads(Path(fusion).read_text()) if isinstance(fusion, (str, Path)) else fusion
         if method not in ("rule", *FEATURE_SETS):
             raise ValueError(f"method must be rule or one of {list(FEATURE_SETS)}")
@@ -402,7 +438,7 @@ class PhoneGazePipeline:
             raise IOError(f"Cannot open video source: {source}")
         live = isinstance(source, int) or "://" in str(source)
         fps = cap.get(cv2.CAP_PROP_FPS) or 0.0
-        recent, run_start, start, index, done = deque(), None, time.time(), -1, 0
+        tracker, start, index, done = PhoneAlertTracker(smooth_s, alert_s), time.time(), -1, 0
         try:
             while max_frames is None or done < max_frames:
                 ok, frame = cap.read()
@@ -413,15 +449,7 @@ class PhoneGazePipeline:
                     continue
                 t = (time.time() - start) if live or fps <= 0 else index / fps
                 r = self.predict(frame, camera)
-                recent.append((t, r["score"]))
-                while recent and t - recent[0][0] > smooth_s:
-                    recent.popleft()
-                smoothed = float(np.mean([s for _, s in recent]))
-                on = smoothed >= r["threshold"]
-                run_start = (run_start if run_start is not None else t) if on else None
-                duration = 0.0 if run_start is None else t - run_start
-                r.update(frame=index, time_s=t, smoothed=smoothed, on_phone_s=duration,
-                         alert=bool(on and duration >= alert_s))
+                r.update(frame=index, time_s=t, **tracker.update(t, r["score"], r["threshold"]))
                 done += 1
                 yield (r, frame) if with_frame else r
         finally:
